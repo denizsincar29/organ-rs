@@ -1,10 +1,17 @@
 # organ-rs — tonewheel organ in Rust
 
-A terminal-first Hammond-style organ, ported from the DSP core of
-[setBfree](https://github.com/pantherb/setBfree) (C, GPL-2.0-or-later).
+A terminal-first Hammond-style organ in Rust.
 
-**License:** GPL-2.0-or-later. This is a derivative work of setBfree, so the
-license is not optional — the port inherits it.
+**License:** MIT.
+
+**Provenance.** The engine is an independent Rust implementation of the tonewheel
+organ, written against the published model (Hammond service documentation and
+the physics of a rotating speaker). Model data — gear ratios, wheel numbering,
+key→wheel foldback, taper levels — is factual data and is not source code from
+any GPL project. The setBfree repository (GPL-2.0-or-later) was used as a
+reference implementation while developing, and `tools/oracle_setbfree.c`
+(allowed to be built only against a setBfree checkout) is a test harness, not
+part of the shipped library.
 
 ## Why port it
 

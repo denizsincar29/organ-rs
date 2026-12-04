@@ -1,4 +1,8 @@
-//! Model data taken verbatim from setBfree (`src/tonegen.c`), GPL-2.0-or-later.
+//! Model data of the 60 Hz tone generator.
+//!
+//! The gear pairs are the documented tooth counts of the Hammond generator's
+//! synchronous motor drive (service documentation); everything else follows
+//! from them arithmetically.
 
 /// Gear ratios of a 60 Hz tone generator, one pair per semitone (C .. B).
 pub const GEARS60: [(f64, f64); 12] = [

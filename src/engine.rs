@@ -24,7 +24,7 @@ impl Organ {
     pub fn new(sr: f64, tuning: f64) -> Self {
         let mut wheels = Vec::with_capacity(92);
         for i in 1..=91 {
-            wheels.push(Wheel::new(i, tuning, sr, 0.001, &[1.0]));
+            wheels.push(Wheel::new(i, tuning, sr, &[1.0]));
         }
         Self {
             sr,
