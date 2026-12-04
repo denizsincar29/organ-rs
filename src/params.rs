@@ -32,12 +32,12 @@ impl Params {
             bars: Default::default(),
             rotary: AtomicU32::new(1),
             volume: AtomicU32::new(100),
-            drive: AtomicU32::new(0),
-            perc_on: AtomicBool::new(false),
+            drive: AtomicU32::new(18),
+            perc_on: AtomicBool::new(true),
             perc_third: AtomicBool::new(true),
             perc_soft: AtomicBool::new(false),
             perc_fast: AtomicBool::new(true),
-            vibrato: AtomicU32::new(0),
+            vibrato: AtomicU32::new(6),
             tuning_mhz: AtomicU32::new(440_000),
         };
         p.set_bars("888000000").unwrap();

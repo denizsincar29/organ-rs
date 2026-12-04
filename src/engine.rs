@@ -1,35 +1,16 @@
-//! Tone generator + key contacts + percussion, i.e. everything before the
-//! preamp. The bus layout is the B3 one: nine contacts per manual, one per
-//! drawbar foot, each contact wired to a wheel an exact number of semitones
-//! away from the played note.
+//! Tone generator, key contacts, key click and percussion.
+//!
+//! The generator runs free; the manuals only gate its output through the
+//! contact matrix. Everything here is per-sample: one pass over 91 wheels, then
+//! one pass over the keys that are sounding.
 
 use crate::params::Params;
 use crate::wheels::{Bank, WHEELS};
+use crate::wiring::{Wiring, BARS};
 use std::sync::atomic::Ordering;
 
-/// Drawbar foot -> semitone offset from the played note (8' = unison).
-pub const BAR_OFFSET: [i32; 9] = [-12, 7, 0, 12, 19, 24, 28, 31, 36];
-pub const BARS: usize = 9;
-
-/// Key-contact taper: the upper half of the generator is progressively
-/// attenuated, which is why the top drawbars sound softer than the bottom ones.
-#[inline]
-fn taper(wheel: i32) -> f32 {
-    10f32.powf(-0.0035 * (wheel - 1) as f32)
-}
-
-/// Fold a wheel number into 1..=91 the way the manual's wiring does: run off
-/// the top or bottom of the generator and you land an octave lower/higher.
-#[inline]
-pub fn fold(mut w: i32) -> usize {
-    while w < 1 {
-        w += 12;
-    }
-    while w > 91 {
-        w -= 12;
-    }
-    w as usize
-}
+/// Percussion taps the 4' (2nd harmonic) or 2 2/3' (3rd harmonic) contact.
+const PERC_BAR_3RD: usize = 4;
 
 struct Click {
     env: f32,
@@ -39,9 +20,7 @@ struct Click {
 }
 
 impl Click {
-    fn silent() -> Self {
-        Self { env: 0.0, decay: 0.0, seed: 1, prev: 0.0 }
-    }
+    const SILENT: Self = Self { env: 0.0, decay: 0.0, seed: 1, prev: 0.0 };
     #[inline]
     fn next(&mut self) -> f32 {
         if self.env <= 1e-5 {
@@ -51,8 +30,7 @@ impl Click {
         self.seed ^= self.seed >> 17;
         self.seed ^= self.seed << 5;
         let n = (self.seed as f32 / u32::MAX as f32) * 2.0 - 1.0;
-        // differentiate white noise -> highpassed click
-        let hp = n - self.prev;
+        let hp = n - self.prev; // differentiate: a click is mostly HF
         self.prev = n;
         let out = hp * self.env;
         self.env *= self.decay;
@@ -62,22 +40,19 @@ impl Click {
 
 pub struct Organ {
     pub bank: Bank,
+    wiring: Wiring,
     sr: f64,
-    /// Per-key amplitude envelope and pressed state.
     env: [f32; 128],
     held: [bool; 128],
-    /// Held key count, for percussion single-trigger.
-    held_count: u32,
-    /// Notes that are still sounding (held, or ringing out their release).
     sounding: Vec<u8>,
+    held_count: u32,
     clicks: [Click; 8],
     perc_env: f32,
-    perc_wheel: usize,
     perc_decay: f32,
-    // parameters snapshotted per block
+    perc_wheel: usize,
     bar_gain: [f32; BARS],
     perc_on: bool,
-    perc_third: bool,
+    perc_3rd: bool,
     perc_soft: bool,
     perc_fast: bool,
 }
@@ -86,18 +61,19 @@ impl Organ {
     pub fn new(sr: f64) -> Self {
         Self {
             bank: Bank::new(sr, 440.0),
+            wiring: Wiring::load(),
             sr,
             env: [0.0; 128],
             held: [false; 128],
-            held_count: 0,
             sounding: Vec::with_capacity(32),
-            clicks: std::array::from_fn(|_| Click::silent()),
+            held_count: 0,
+            clicks: [Click::SILENT; 8],
             perc_env: 0.0,
-            perc_wheel: 0,
-            perc_decay: 0.9999,
+            perc_decay: 0.0,
+            perc_wheel: 1,
             bar_gain: [0.0; BARS],
             perc_on: false,
-            perc_third: true,
+            perc_3rd: true,
             perc_soft: false,
             perc_fast: true,
         }
@@ -108,7 +84,7 @@ impl Organ {
             self.bar_gain[i] = p.bar_gain(i);
         }
         self.perc_on = p.perc_on.load(Ordering::Relaxed);
-        self.perc_third = p.perc_third.load(Ordering::Relaxed);
+        self.perc_3rd = p.perc_third.load(Ordering::Relaxed);
         self.perc_soft = p.perc_soft.load(Ordering::Relaxed);
         self.perc_fast = p.perc_fast.load(Ordering::Relaxed);
         let tuning = p.tuning_mhz.load(Ordering::Relaxed) as f64 / 1000.0;
@@ -117,48 +93,45 @@ impl Organ {
 
     pub fn note_on(&mut self, note: u8, velocity: u8) {
         let n = note as usize;
-        if n > 127 {
-            return;
-        }
         if !self.held[n] {
             self.held[n] = true;
             self.held_count += 1;
-            if !self.sounding.contains(&(n as u8)) {
-                self.sounding.push(n as u8);
+            if !self.sounding.contains(&note) {
+                self.sounding.push(note);
             }
         }
-        // key click: a short burst of highpassed noise, louder on hard hits
-        let idx = (n + 1) % self.clicks.len();
-        let vel = (velocity as f32 / 127.0).max(0.15);
+        let vel = (velocity as f32 / 127.0).max(0.2);
+        let idx = (n + 1) % 8;
         self.clicks[idx] = Click {
-            env: 0.5 * vel,
+            env: 0.55 * vel,
             decay: (-1.0 / (0.0045 * self.sr)).exp() as f32,
-            seed: 0x9E37_79B9 ^ (n as u32).wrapping_mul(2654435761),
+            seed: 0x9E37_79B9 ^ (n as u32).wrapping_mul(2_654_435_761),
             prev: 0.0,
         };
-        // percussion: single trigger, taken from the 4' or 2 2/3' contact of
-        // the key that started the phrase
+        // percussion: single-triggered, upper manual, taken from the key's
+        // 4' or 2 2/3' contact
         if self.perc_on && self.held_count <= 1 {
-            let off = if self.perc_third { BAR_OFFSET[4] } else { BAR_OFFSET[3] };
-            self.perc_wheel = fold(n as i32 - 23 + off);
-            let secs = if self.perc_fast { 0.38 } else { 1.6 };
-            self.perc_env = if self.perc_soft { 0.35 } else { 0.7 };
-            self.perc_decay = (-1.0 / (secs * self.sr)).exp() as f32;
+            if let Some(key) = Wiring::key_of(note) {
+                let c = self.wiring.contact(key, if self.perc_3rd { PERC_BAR_3RD } else { 3 });
+                if c.wheel > 0 {
+                    self.perc_wheel = c.wheel as usize;
+                    let secs = if self.perc_fast { 0.42 } else { 1.7 };
+                    self.perc_env = if self.perc_soft { 1.1 } else { 2.2 };
+                    self.perc_decay = (-1.0 / (secs * self.sr)).exp() as f32;
+                }
+            }
         }
     }
 
     pub fn note_off(&mut self, note: u8) {
         let n = note as usize;
-        if n > 127 {
-            return;
-        }
         if self.held[n] {
             self.held[n] = false;
             self.held_count = self.held_count.saturating_sub(1);
         }
-        let idx = (n + 2) % self.clicks.len();
+        let idx = (n + 2) % 8;
         self.clicks[idx] = Click {
-            env: 0.22,
+            env: 0.25,
             decay: (-1.0 / (0.003 * self.sr)).exp() as f32,
             seed: 0x85EB_CA6B ^ (n as u32).wrapping_mul(40503),
             prev: 0.0,
@@ -167,51 +140,61 @@ impl Organ {
 
     pub fn all_notes_off(&mut self) {
         for n in 0..128 {
-            if self.held[n] {
-                self.held[n] = false;
-            }
+            self.held[n] = false;
         }
         self.held_count = 0;
     }
 
-    /// Render one block into `out` (mono).
     pub fn process(&mut self, out: &mut [f32]) {
         let mut wv = [0.0f32; WHEELS];
-        let attack = 1.0 - (-1.0 / (0.0025 * self.sr)).exp();
-        let release = 1.0 - (-1.0 / (0.030 * self.sr)).exp();
+        let attack = 1.0 - (-1.0 / (0.0030 * self.sr)).exp();
+        let release = 1.0 - (-1.0 / (0.028 * self.sr)).exp();
+        let atk = attack as f32;
+        let rel = release as f32;
+
         for s in out.iter_mut() {
             self.bank.sample(&mut wv);
             let mut acc = 0.0f32;
+
             for idx in 0..self.sounding.len() {
-                let k = self.sounding[idx] as usize;
-                let target = if self.held[k] { 1.0f32 } else { 0.0f32 };
-                let e = &mut self.env[k];
-                let coef = if target > *e { attack } else { release };
-                *e += (target - *e) * coef as f32;
+                let note = self.sounding[idx] as usize;
+                let target = if self.held[note] { 1.0 } else { 0.0 };
+                let e = &mut self.env[note];
+                let coef = if target > *e { atk } else { rel };
+                *e += (target - *e) * coef;
                 if *e < 1e-4 && target == 0.0 {
                     continue;
                 }
-                let mut key = 0.0;
+                let Some(key) = Wiring::key_of(note as u8) else { continue };
+                let mut level = 0.0f32;
                 for bar in 0..BARS {
-                    if self.bar_gain[bar] <= 0.0 {
+                    let bg = self.bar_gain[bar];
+                    if bg <= 0.0 {
                         continue;
                     }
-                    let w = fold(k as i32 - 23 + BAR_OFFSET[bar]);
-                    key += wv[w - 1] * taper(w as i32) * self.bar_gain[bar];
+                    let c = self.wiring.contact(key, bar);
+                    if c.wheel > 0 {
+                        level += wv[c.wheel as usize - 1] * c.gain * bg;
+                    }
                 }
-                acc += key * *e;
+                for &(bus, wheel, gain) in &self.wiring.leak[key] {
+                    let bg = self.bar_gain[bus as usize];
+                    if bg > 0.0 {
+                        level += wv[wheel as usize - 1] * gain * bg;
+                    }
+                }
+                acc += level * *e;
             }
-            // percussion runs through the same scanner/leslie path
-            if self.perc_env > 1e-4 {
-                acc += wv[self.perc_wheel - 1] * taper(self.perc_wheel as i32) * self.perc_env * 1.4;
+
+            if self.perc_env > 1e-4 && self.perc_wheel > 0 {
+                acc += wv[self.perc_wheel - 1] * self.perc_env * 0.5;
                 self.perc_env *= self.perc_decay;
             }
             for c in self.clicks.iter_mut() {
-                acc += c.next() * 0.10;
+                acc += c.next() * 0.12;
             }
-            *s = acc * 0.42;
+            *s = acc * 0.22;
         }
-        self.sounding
-            .retain(|&k| self.held[k as usize] || self.env[k as usize] > 1e-4);
+        self.sounding.retain(|&n| self.held[n as usize] || self.env[n as usize] > 1e-4);
     }
 }

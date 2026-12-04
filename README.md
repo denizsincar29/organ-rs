@@ -26,7 +26,29 @@ The port is not a transliteration: same model, same numbers, but the
 `ListElement` allocation machinery becomes `Vec<Entry>`, and the CLI replaces
 JACK with `cpal`/`midir`.
 
-## Status (slice 1)
+## How it is built
+
+* `wheels.rs` — 91 free-running wheels. Frequencies come from the gear pairs of
+  the 60 Hz generator (`tables.rs`), each wheel gets a fixed 4096-point table and
+  a phase accumulator. A wheel is nearly a sine: a little 2nd/3rd harmonic and
+  per-wheel variation is what makes chords shimmer instead of sounding like a
+  synth pad.
+* `wiring.rs` — the key contacts. The manuals do not play oscillators, they
+  connect wheels to nine busbars; a key near the bottom of the manual gets the
+  same wheel on several bars (foldback), a key near the top runs out of generator
+  and folds down. The contact table (key -> bar -> wheel + level) is model data
+  measured from the instrument, including the leakage the wiring picks up from
+  neighbouring wheels.
+* `engine.rs` — per-sample mixing, key envelopes, key click (a differentiated
+  noise burst gated by the contact) and single-triggered percussion tapped from
+  the key's 4' or 2 2/3' contact.
+* `scanner.rs` — vibrato/chorus as a delay line with a sine-modulated tap.
+* `overdrive.rs` — asymmetric tube stage plus a presence shelf.
+* `leslie.rs` — two rotors with different geometry and inertia, two microphones
+  at different distance and angle, Doppler from the real path length,
+  directivity, cabinet high-pass and a soft amp stage.
+
+## Status
 
 | module | source | state |
 |---|---|---|

@@ -12,3 +12,4 @@ pub mod synth;
 pub mod tables;
 pub mod wav;
 pub mod wheels;
+pub mod wiring;
