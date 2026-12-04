@@ -31,7 +31,7 @@ impl Params {
         let p = Self {
             bars: Default::default(),
             rotary: AtomicU32::new(1),
-            volume: AtomicU32::new(100),
+            volume: AtomicU32::new(112),
             drive: AtomicU32::new(0),
             perc_on: AtomicBool::new(true),
             perc_third: AtomicBool::new(true),

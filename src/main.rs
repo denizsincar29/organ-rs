@@ -161,6 +161,11 @@ fn main() {
         return;
     }
 
+    if let Some(b) = arg(&args, "--buffer") {
+        if let Ok(n) = b.parse::<u32>() {
+            audio::set_buffer(n);
+        }
+    }
     let out_name = arg(&args, "--out");
     let (device, config, format) = match audio::open(out_name.as_deref()) {
         Ok(v) => v,

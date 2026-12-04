@@ -2,10 +2,18 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::synth::Synth;
+
+/// Period we ask for, in frames. Small = playable latency; if the device
+/// refuses it we fall back to whatever the server suggests.
+static WANT_BUFFER: AtomicU32 = AtomicU32::new(256);
+
+pub fn set_buffer(frames: u32) {
+    WANT_BUFFER.store(frames.max(32), Ordering::Relaxed);
+}
 
 /// Level meter, so `--selftest` can prove sound is actually flowing.
 #[derive(Default)]
@@ -29,7 +37,6 @@ impl Probe {
         if m > f32::from_bits(self.peak.load(Ordering::Relaxed) as u32) {
             self.peak.store(m.to_bits() as u64, Ordering::Relaxed);
         }
-        // accumulate energy as integer ticks (1 tick = 1e-9), u64 adds are atomic
         let e = (0.5 * (l * l + r * r) as f64 * 1e9) as u64;
         self.sum_sq.fetch_add(e, Ordering::Relaxed);
         self.frames.fetch_add(1, Ordering::Relaxed);
@@ -84,6 +91,64 @@ pub fn open(name: Option<&str>) -> Result<(cpal::Device, StreamConfig, SampleFor
     Ok((device, config, format))
 }
 
+fn err_fn(e: cpal::StreamError) {
+    eprintln!("audio: {e}");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/b3.audio.log")
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "audio: {e}");
+    }
+}
+
+fn build(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    format: SampleFormat,
+    synth: Arc<Mutex<Synth>>,
+) -> Result<cpal::Stream, String> {
+    let channels = config.channels as usize;
+    let mut scratch: Vec<f32> = Vec::new();
+    match format {
+        SampleFormat::F32 => device.build_output_stream(
+            config,
+            move |data: &mut [f32], _| {
+                let Ok(mut synth) = synth.try_lock() else { return };
+                scratch.resize(data.len() * 2 / channels.max(1), 0.0);
+                synth.process(&mut scratch);
+                write_frames(data, &scratch, channels);
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I16 => device.build_output_stream(
+            config,
+            move |data: &mut [i16], _| {
+                let Ok(mut synth) = synth.try_lock() else { return };
+                scratch.resize(data.len() * 2 / channels.max(1), 0.0);
+                synth.process(&mut scratch);
+                for (i, frame) in data.chunks_mut(channels).enumerate() {
+                    let l = scratch.get(i * 2).copied().unwrap_or(0.0);
+                    let r = scratch.get(i * 2 + 1).copied().unwrap_or(l);
+                    frame[0] = (l * 32767.0) as i16;
+                    if channels > 1 {
+                        frame[1] = (r * 32767.0) as i16;
+                    }
+                    for c in frame.iter_mut().skip(2) {
+                        *c = 0;
+                    }
+                }
+            },
+            err_fn,
+            None,
+        ),
+        f => return Err(format!("формат {f:?} не поддерживается")),
+    }
+    .map_err(|e| e.to_string())
+}
+
 pub fn start(
     device: cpal::Device,
     config: StreamConfig,
@@ -92,85 +157,32 @@ pub fn start(
 ) -> Result<cpal::Stream, String> {
     // warm up outside the callback: first-block page faults look exactly like
     // an underrun to the driver
-    {
-        let mut warm = vec![0.0f32; 512];
-        let mut s = synth;
-        s.process(&mut warm);
-        return start_stream(device, config, format, Arc::new(Mutex::new(s)));
+    let mut s = synth;
+    let mut warm = vec![0.0f32; 1024];
+    s.process(&mut warm);
+
+    let shared = Arc::new(Mutex::new(s));
+    let want = WANT_BUFFER.load(Ordering::Relaxed);
+
+    // ask for a small period first: that is what makes it playable under the
+    // fingers. Only if the device refuses do we take the server's default.
+    let mut cfg = config.clone();
+    cfg.buffer_size = cpal::BufferSize::Fixed(want);
+    match build(&device, &cfg, format, shared.clone()) {
+        Ok(stream) => {
+            stream.play().map_err(|e| e.to_string())?;
+            eprintln!("audio: период {} сэмплов", want);
+            Ok(stream)
+        }
+        Err(e) => {
+            eprintln!("audio: период {} не принят ({e}), беру серверный", want);
+            let mut cfg = config;
+            cfg.buffer_size = cpal::BufferSize::Default;
+            let stream = build(&device, &cfg, format, shared)?;
+            stream.play().map_err(|e| e.to_string())?;
+            Ok(stream)
+        }
     }
-}
-
-fn start_stream(
-    device: cpal::Device,
-    config: StreamConfig,
-    format: SampleFormat,
-    synth: Arc<Mutex<Synth>>,
-) -> Result<cpal::Stream, String> {
-    let channels = config.channels as usize;
-    let mut config = config;
-    let err_fn = |e| {
-        eprintln!("audio: {e}");
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/b3.audio.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(f, "audio: {e}");
-        }
-    };
-    let mut config = config;
-    // let the server pick the period: a hard 256 under PipeWire is a recipe
-    // for xruns, and the latency difference is inaudible
-    config.buffer_size = cpal::BufferSize::Default;
-
-    let mut scratch: Vec<f32> = Vec::new();
-
-    let stream = match format {
-        SampleFormat::F32 => {
-            let s = synth.clone();
-            device.build_output_stream(
-                &config,
-                move |data: &mut [f32], _| {
-                    let Ok(mut synth) = s.try_lock() else { return };
-                    scratch.resize(data.len() * 2 / channels.max(1), 0.0);
-                    synth.process(&mut scratch);
-                    write_frames(data, &scratch, channels);
-                },
-                err_fn,
-                None,
-            )
-        }
-        SampleFormat::I16 => {
-            let s = synth.clone();
-            device.build_output_stream(
-                &config,
-                move |data: &mut [i16], _| {
-                    let Ok(mut synth) = s.try_lock() else { return };
-                    scratch.resize(data.len() * 2 / channels.max(1), 0.0);
-                    synth.process(&mut scratch);
-                    for (i, frame) in data.chunks_mut(channels).enumerate() {
-                        let l = scratch.get(i * 2).copied().unwrap_or(0.0);
-                        let r = scratch.get(i * 2 + 1).copied().unwrap_or(l);
-                        frame[0] = (l * 32767.0) as i16;
-                        if channels > 1 {
-                            frame[1] = (r * 32767.0) as i16;
-                        }
-                        for c in frame.iter_mut().skip(2) {
-                            *c = 0;
-                        }
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
-        f => return Err(format!("формат {f:?} не поддерживается")),
-    }
-    .map_err(|e| e.to_string())?;
-
-    stream.play().map_err(|e| e.to_string())?;
-    Ok(stream)
 }
 
 fn write_frames(data: &mut [f32], stereo: &[f32], channels: usize) {
