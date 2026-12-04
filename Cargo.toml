@@ -1,0 +1,20 @@
+[package]
+name = "b3-organ"
+version = "0.1.0"
+edition = "2021"
+description = "Tonewheel organ engine (GPL port of the setBfree DSP core) with a terminal-first interface"
+license = "GPL-2.0-or-later"
+repository = "https://github.com/denizsincar29/organ-rs"
+
+[lib]
+name = "b3_organ_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "b3"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
