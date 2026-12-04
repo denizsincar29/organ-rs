@@ -1,83 +1,217 @@
-//! Tone generator runtime: free-running wheels mixed into 27 key contacts.
+//! Tone generator + key contacts + percussion, i.e. everything before the
+//! preamp. The bus layout is the B3 one: nine contacts per manual, one per
+//! drawbar foot, each contact wired to a wheel an exact number of semitones
+//! away from the played note.
 
-use crate::matrix::PlayMatrix;
-use crate::wheel::Wheel;
+use crate::params::Params;
+use crate::wheels::{Bank, WHEELS};
+use std::sync::atomic::Ordering;
 
-pub const BUSES: usize = 27;
-pub const MAX_KEYS: usize = 160;
+/// Drawbar foot -> semitone offset from the played note (8' = unison).
+pub const BAR_OFFSET: [i32; 9] = [-12, 7, 0, 12, 19, 24, 28, 31, 36];
+pub const BARS: usize = 9;
 
-/// Master gain matching setBfree's `outputLevelTrim` * swell pedal, calibrated
-/// against the reference render.
-pub const OUTPUT_TRIM: f32 = 0.07 * 0.07;
+/// Key-contact taper: the upper half of the generator is progressively
+/// attenuated, which is why the top drawbars sound softer than the bottom ones.
+#[inline]
+fn taper(wheel: i32) -> f32 {
+    10f32.powf(-0.0035 * (wheel - 1) as f32)
+}
+
+/// Fold a wheel number into 1..=91 the way the manual's wiring does: run off
+/// the top or bottom of the generator and you land an octave lower/higher.
+#[inline]
+pub fn fold(mut w: i32) -> usize {
+    while w < 1 {
+        w += 12;
+    }
+    while w > 91 {
+        w -= 12;
+    }
+    w as usize
+}
+
+struct Click {
+    env: f32,
+    decay: f32,
+    seed: u32,
+    prev: f32,
+}
+
+impl Click {
+    fn silent() -> Self {
+        Self { env: 0.0, decay: 0.0, seed: 1, prev: 0.0 }
+    }
+    #[inline]
+    fn next(&mut self) -> f32 {
+        if self.env <= 1e-5 {
+            return 0.0;
+        }
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 17;
+        self.seed ^= self.seed << 5;
+        let n = (self.seed as f32 / u32::MAX as f32) * 2.0 - 1.0;
+        // differentiate white noise -> highpassed click
+        let hp = n - self.prev;
+        self.prev = n;
+        let out = hp * self.env;
+        self.env *= self.decay;
+        out
+    }
+}
 
 pub struct Organ {
-    pub sr: f64,
-    pub tuning: f64,
-    wheels: Vec<Wheel>,
-    matrix: PlayMatrix,
-    drawbar: [f32; BUSES],
-    active: [bool; MAX_KEYS],
-    bus: [f32; BUSES],
+    pub bank: Bank,
+    sr: f64,
+    /// Per-key amplitude envelope and pressed state.
+    env: [f32; 128],
+    held: [bool; 128],
+    /// Held key count, for percussion single-trigger.
+    held_count: u32,
+    /// Notes that are still sounding (held, or ringing out their release).
+    sounding: Vec<u8>,
+    clicks: [Click; 8],
+    perc_env: f32,
+    perc_wheel: usize,
+    perc_decay: f32,
+    // parameters snapshotted per block
+    bar_gain: [f32; BARS],
+    perc_on: bool,
+    perc_third: bool,
+    perc_soft: bool,
+    perc_fast: bool,
 }
 
 impl Organ {
-    pub fn new(sr: f64, tuning: f64) -> Self {
-        let mut wheels = Vec::with_capacity(92);
-        for i in 1..=91 {
-            wheels.push(Wheel::new(i, tuning, sr, &[1.0]));
-        }
+    pub fn new(sr: f64) -> Self {
         Self {
+            bank: Bank::new(sr, 440.0),
             sr,
-            tuning,
-            wheels,
-            matrix: PlayMatrix::load(),
-            drawbar: [0.0; BUSES],
-            active: [false; MAX_KEYS],
-            bus: [0.0; BUSES],
+            env: [0.0; 128],
+            held: [false; 128],
+            held_count: 0,
+            sounding: Vec::with_capacity(32),
+            clicks: std::array::from_fn(|_| Click::silent()),
+            perc_env: 0.0,
+            perc_wheel: 0,
+            perc_decay: 0.9999,
+            bar_gain: [0.0; BARS],
+            perc_on: false,
+            perc_third: true,
+            perc_soft: false,
+            perc_fast: true,
         }
     }
 
-    /// `upper` is nine drawbar positions 0..=8, 16' first.
-    pub fn set_upper_drawbars(&mut self, upper: &[u8; 9]) {
-        for (i, &v) in upper.iter().enumerate() {
-            self.drawbar[i] = v as f32 / 8.0;
+    pub fn update_params(&mut self, p: &Params) {
+        for i in 0..BARS {
+            self.bar_gain[i] = p.bar_gain(i);
         }
+        self.perc_on = p.perc_on.load(Ordering::Relaxed);
+        self.perc_third = p.perc_third.load(Ordering::Relaxed);
+        self.perc_soft = p.perc_soft.load(Ordering::Relaxed);
+        self.perc_fast = p.perc_fast.load(Ordering::Relaxed);
+        let tuning = p.tuning_mhz.load(Ordering::Relaxed) as f64 / 1000.0;
+        self.bank.set_tuning(tuning);
     }
 
-    pub fn key_on(&mut self, key: usize) {
-        if key < MAX_KEYS {
-            self.active[key] = true;
+    pub fn note_on(&mut self, note: u8, velocity: u8) {
+        let n = note as usize;
+        if n > 127 {
+            return;
         }
-    }
-
-    pub fn key_off(&mut self, key: usize) {
-        if key < MAX_KEYS {
-            self.active[key] = false;
-        }
-    }
-
-    pub fn process(&mut self, out: &mut [f32]) {
-        // The tone generator free-runs: every wheel advances exactly once per
-        // sample, and its current value is distributed to the key contacts.
-        let mut wv = [0.0f32; 92];
-        for sample in out.iter_mut() {
-            for (i, w) in self.wheels.iter_mut().enumerate() {
-                wv[i + 1] = w.next();
+        if !self.held[n] {
+            self.held[n] = true;
+            self.held_count += 1;
+            if !self.sounding.contains(&(n as u8)) {
+                self.sounding.push(n as u8);
             }
-            self.bus = [0.0; BUSES];
-            for key in 0..MAX_KEYS {
-                if !self.active[key] {
+        }
+        // key click: a short burst of highpassed noise, louder on hard hits
+        let idx = (n + 1) % self.clicks.len();
+        let vel = (velocity as f32 / 127.0).max(0.15);
+        self.clicks[idx] = Click {
+            env: 0.5 * vel,
+            decay: (-1.0 / (0.0045 * self.sr)).exp() as f32,
+            seed: 0x9E37_79B9 ^ (n as u32).wrapping_mul(2654435761),
+            prev: 0.0,
+        };
+        // percussion: single trigger, taken from the 4' or 2 2/3' contact of
+        // the key that started the phrase
+        if self.perc_on && self.held_count <= 1 {
+            let off = if self.perc_third { BAR_OFFSET[4] } else { BAR_OFFSET[3] };
+            self.perc_wheel = fold(n as i32 - 23 + off);
+            let secs = if self.perc_fast { 0.38 } else { 1.6 };
+            self.perc_env = if self.perc_soft { 0.35 } else { 0.7 };
+            self.perc_decay = (-1.0 / (secs * self.sr)).exp() as f32;
+        }
+    }
+
+    pub fn note_off(&mut self, note: u8) {
+        let n = note as usize;
+        if n > 127 {
+            return;
+        }
+        if self.held[n] {
+            self.held[n] = false;
+            self.held_count = self.held_count.saturating_sub(1);
+        }
+        let idx = (n + 2) % self.clicks.len();
+        self.clicks[idx] = Click {
+            env: 0.22,
+            decay: (-1.0 / (0.003 * self.sr)).exp() as f32,
+            seed: 0x85EB_CA6B ^ (n as u32).wrapping_mul(40503),
+            prev: 0.0,
+        };
+    }
+
+    pub fn all_notes_off(&mut self) {
+        for n in 0..128 {
+            if self.held[n] {
+                self.held[n] = false;
+            }
+        }
+        self.held_count = 0;
+    }
+
+    /// Render one block into `out` (mono).
+    pub fn process(&mut self, out: &mut [f32]) {
+        let mut wv = [0.0f32; WHEELS];
+        let attack = 1.0 - (-1.0 / (0.0025 * self.sr)).exp();
+        let release = 1.0 - (-1.0 / (0.030 * self.sr)).exp();
+        for s in out.iter_mut() {
+            self.bank.sample(&mut wv);
+            let mut acc = 0.0f32;
+            for idx in 0..self.sounding.len() {
+                let k = self.sounding[idx] as usize;
+                let target = if self.held[k] { 1.0f32 } else { 0.0f32 };
+                let e = &mut self.env[k];
+                let coef = if target > *e { attack } else { release };
+                *e += (target - *e) * coef as f32;
+                if *e < 1e-4 && target == 0.0 {
                     continue;
                 }
-                for e in &self.matrix.keys[key] {
-                    self.bus[e.bus as usize] += wv[e.wheel as usize] * e.gain;
+                let mut key = 0.0;
+                for bar in 0..BARS {
+                    if self.bar_gain[bar] <= 0.0 {
+                        continue;
+                    }
+                    let w = fold(k as i32 - 23 + BAR_OFFSET[bar]);
+                    key += wv[w - 1] * taper(w as i32) * self.bar_gain[bar];
                 }
+                acc += key * *e;
             }
-            let mut acc = 0.0;
-            for b in 0..BUSES {
-                acc += self.bus[b] * self.drawbar[b];
+            // percussion runs through the same scanner/leslie path
+            if self.perc_env > 1e-4 {
+                acc += wv[self.perc_wheel - 1] * taper(self.perc_wheel as i32) * self.perc_env * 1.4;
+                self.perc_env *= self.perc_decay;
             }
-            *sample = acc * OUTPUT_TRIM;
+            for c in self.clicks.iter_mut() {
+                acc += c.next() * 0.10;
+            }
+            *s = acc * 0.42;
         }
+        self.sounding
+            .retain(|&k| self.held[k as usize] || self.env[k as usize] > 1e-4);
     }
 }

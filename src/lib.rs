@@ -1,7 +1,14 @@
-//! Tonewheel organ engine, ported from setBfree (GPL-2.0-or-later).
+//! Tonewheel organ engine: generator, key contacts, scanner, preamp, Leslie.
 
+pub mod audio;
 pub mod engine;
-pub mod matrix;
+pub mod leslie;
+pub mod midiin;
+pub mod overdrive;
+pub mod params;
+pub mod repl;
+pub mod scanner;
+pub mod synth;
 pub mod tables;
 pub mod wav;
-pub mod wheel;
+pub mod wheels;

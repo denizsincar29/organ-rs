@@ -1,8 +1,8 @@
 [package]
 name = "b3-organ"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Tonewheel organ engine (GPL port of the setBfree DSP core) with a terminal-first interface"
+description = "Tonewheel organ in Rust: generator, key contacts, scanner vibrato, tube overdrive, two-rotor Leslie. MIDI in, audio out, drawbars from the terminal"
 license = "MIT"
 repository = "https://github.com/denizsincar29/organ-rs"
 
@@ -13,6 +13,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "b3"
 path = "src/main.rs"
+
+[dependencies]
+cpal = "0.15"
+midir = "0.10"
 
 [profile.release]
 opt-level = 3
