@@ -95,7 +95,12 @@ impl Organ {
         let n = note as usize;
         if !self.held[n] {
             self.held[n] = true;
-            self.held_count += 1;
+            // Only keys that actually exist on the manual count: a stray note
+            // from a controller layer must not keep the percussion from
+            // re-triggering for the rest of the session.
+            if Wiring::key_of(note).is_some() {
+                self.held_count += 1;
+            }
             if !self.sounding.contains(&note) {
                 self.sounding.push(note);
             }
@@ -110,14 +115,19 @@ impl Organ {
         };
         // percussion: single-triggered, upper manual, taken from the key's
         // 4' or 2 2/3' contact
-        if self.perc_on && self.held_count <= 1 {
+        if self.perc_on && self.held_count <= 1 && Wiring::key_of(note).is_some() {
             if let Some(key) = Wiring::key_of(note) {
                 let c = self.wiring.contact(key, if self.perc_3rd { PERC_BAR_3RD } else { 3 });
                 if c.wheel > 0 {
                     self.perc_wheel = c.wheel as usize;
-                    let secs = if self.perc_fast { 0.42 } else { 1.7 };
+                    // -60 dB in `secs`, i.e. a knock and not a pad
+                    let secs = if self.perc_fast { 0.30 } else { 1.25 };
+                    if std::env::var("B3_DEBUG").is_ok() {
+                        eprintln!("perc: note {} key {} wheel {} env {:.2}", note, key, c.wheel,
+                                  if self.perc_soft { 1.1 } else { 2.2 });
+                    }
                     self.perc_env = if self.perc_soft { 1.1 } else { 2.2 };
-                    self.perc_decay = (-1.0 / (secs * self.sr)).exp() as f32;
+                    self.perc_decay = ((0.001f64).ln() / (secs * self.sr)).exp() as f32;
                 }
             }
         }
@@ -127,7 +137,14 @@ impl Organ {
         let n = note as usize;
         if self.held[n] {
             self.held[n] = false;
-            self.held_count = self.held_count.saturating_sub(1);
+            if Wiring::key_of(note).is_some() {
+                self.held_count = self.held_count.saturating_sub(1);
+            }
+        }
+        // The percussive tone lives on the key contacts: let go of the keys
+        // and it stops, it does not ring on by itself.
+        if self.held_count == 0 {
+            self.perc_env = 0.0;
         }
         let idx = (n + 2) % 8;
         self.clicks[idx] = Click {

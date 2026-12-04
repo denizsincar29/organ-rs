@@ -99,6 +99,9 @@ impl Synth {
                 Err(_) => Vec::new(),
             }
         };
+        if std::env::var("B3_DEBUG").is_ok() && !events.is_empty() {
+            eprintln!("drain {} events", events.len());
+        }
         for ev in events {
             match ev {
                 Event::On(n, v) => self.organ.note_on(n, v),
