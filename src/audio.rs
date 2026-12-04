@@ -90,11 +90,39 @@ pub fn start(
     format: SampleFormat,
     synth: Synth,
 ) -> Result<cpal::Stream, String> {
+    // warm up outside the callback: first-block page faults look exactly like
+    // an underrun to the driver
+    {
+        let mut warm = vec![0.0f32; 512];
+        let mut s = synth;
+        s.process(&mut warm);
+        return start_stream(device, config, format, Arc::new(Mutex::new(s)));
+    }
+}
+
+fn start_stream(
+    device: cpal::Device,
+    config: StreamConfig,
+    format: SampleFormat,
+    synth: Arc<Mutex<Synth>>,
+) -> Result<cpal::Stream, String> {
     let channels = config.channels as usize;
-    let synth = Arc::new(Mutex::new(synth));
-    let err_fn = |e| eprintln!("audio: {e}");
     let mut config = config;
-    config.buffer_size = cpal::BufferSize::Fixed(256);
+    let err_fn = |e| {
+        eprintln!("audio: {e}");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/b3.audio.log")
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "audio: {e}");
+        }
+    };
+    let mut config = config;
+    // let the server pick the period: a hard 256 under PipeWire is a recipe
+    // for xruns, and the latency difference is inaudible
+    config.buffer_size = cpal::BufferSize::Default;
 
     let mut scratch: Vec<f32> = Vec::new();
 

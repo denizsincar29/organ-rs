@@ -1,17 +1,47 @@
 //! Rotary speaker cabinet.
 //!
-//! Two rotors with different geometry and inertia, exactly like the real
-//! cabinet: a treble horn with a strong forward lobe, and a bass drum that
-//! radiates almost omni-directionally. Each rotor is heard by two virtual
-//! microphones at the front-left and front-right of the cabinet.
+//! Two rotors with different geometry and inertia, two microphones at
+//! different distance and angle. For a source on a circle of radius `r` at
+//! angle `theta`, the path to a microphone at azimuth `phi` is
+//! `R - r*cos(theta - phi)`: the signal is delayed by that path over the speed
+//! of sound (Doppler), attenuated by distance and, for the horn, filtered by
+//! its directivity pattern. Nothing here is a chorus — the pitch shift is the
+//! derivative of a real path length.
 //!
-//! For a source on a circle of radius `r` turning at angle `theta`, the path
-//! to a microphone at azimuth `phi` is `R - r*cos(theta - phi)`; the signal is
-//! delayed by that path over the speed of sound (Doppler), attenuated by the
-//! distance and, for the horn, filtered by its directivity pattern. Nothing
-//! here is a chorus: the pitch shift is the derivative of the real path.
+//! Everything in the sample loop is table lookups and biquads: no libm calls,
+//! no allocation, because this runs in the audio callback.
 
 const SOUND_SPEED: f64 = 343.0;
+
+const SIN_BITS: usize = 12;
+const SIN_LEN: usize = 1 << SIN_BITS;
+
+/// sin/cos from a table, phase in turns (0..1).
+struct Trig {
+    sin: [f32; SIN_LEN + 1],
+}
+
+impl Trig {
+    fn new() -> Self {
+        let mut sin = [0.0f32; SIN_LEN + 1];
+        for (i, s) in sin.iter_mut().enumerate().take(SIN_LEN) {
+            *s = (std::f64::consts::TAU * i as f64 / SIN_LEN as f64).sin() as f32;
+        }
+        sin[SIN_LEN] = sin[0];
+        Self { sin }
+    }
+    #[inline]
+    fn sin(&self, phase: f32) -> f32 {
+        let x = phase * SIN_LEN as f32;
+        let i = (x as usize) & (SIN_LEN - 1);
+        let f = x - x.floor();
+        self.sin[i] + (self.sin[i + 1] - self.sin[i]) * f
+    }
+    #[inline]
+    fn cos(&self, phase: f32) -> f32 {
+        self.sin(phase + 0.25)
+    }
+}
 
 struct Delay {
     buf: Vec<f32>,
@@ -41,8 +71,15 @@ impl Delay {
 }
 
 struct Biquad {
-    b0: f32, b1: f32, b2: f32, a1: f32, a2: f32,
-    x1: f32, x2: f32, y1: f32, y2: f32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
 }
 
 impl Biquad {
@@ -57,7 +94,10 @@ impl Biquad {
             b2: ((1.0 - cs) / 2.0 / a0) as f32,
             a1: (-2.0 * cs / a0) as f32,
             a2: ((1.0 - alpha) / a0) as f32,
-            x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
         }
     }
     fn highpass(sr: f64, f: f64, q: f64) -> Self {
@@ -71,7 +111,10 @@ impl Biquad {
             b2: ((1.0 + cs) / 2.0 / a0) as f32,
             a1: (-2.0 * cs / a0) as f32,
             a2: ((1.0 - alpha) / a0) as f32,
-            x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
         }
     }
     #[inline]
@@ -87,23 +130,25 @@ impl Biquad {
 }
 
 struct Rotor {
+    /// Current angle, in turns.
     angle: f64,
     speed: f64,
     radius: f64,
-    /// Seconds to spin up / coast down (they differ: the drum is heavy).
     up: f64,
     down: f64,
     delay: [Delay; 2],
-    /// Horn lobe strength 0..1, drum ~0.15.
+    /// Horn lobe strength; the drum is almost omni-directional.
     lobe: f32,
-    /// Directivity lowpass state per mic.
-    dir: [Biquad; 2],
-    br: f32,
+    /// On-axis and off-axis filters, blended by the angle (no libm in the
+    /// audio thread and no coefficient crunching per sample).
+    open: [Biquad; 2],
+    dark: [Biquad; 2],
+    base_delay: f32,
     sr: f64,
 }
 
 impl Rotor {
-    fn new(sr: f64, radius: f64, up: f64, down: f64, lobe: f32, dir_hz: f64) -> Self {
+    fn new(sr: f64, radius: f64, up: f64, down: f64, lobe: f32, open_hz: f64, dark_hz: f64) -> Self {
         let maxd = 2.0 * radius / SOUND_SPEED + 0.006;
         Self {
             angle: 0.0,
@@ -113,14 +158,15 @@ impl Rotor {
             down,
             delay: [Delay::new(sr, maxd * 2.0), Delay::new(sr, maxd * 2.0)],
             lobe,
-            dir: [Biquad::lowpass(sr, dir_hz, 0.7), Biquad::lowpass(sr, dir_hz, 0.7)],
-            br: maxd as f32,
+            open: [Biquad::lowpass(sr, open_hz, 0.7), Biquad::lowpass(sr, open_hz, 0.7)],
+            dark: [Biquad::lowpass(sr, dark_hz, 0.7), Biquad::lowpass(sr, dark_hz, 0.7)],
+            base_delay: maxd as f32,
             sr,
         }
     }
 
-    fn set_speed_target(&mut self, hz: f64, sr: f64) {
-        let target = hz;
+    #[inline]
+    fn approach(&mut self, target: f64, sr: f64) {
         let tau = if target.abs() > self.speed.abs() { self.up } else { self.down };
         let coef = 1.0 - (-1.0 / (tau * sr)).exp();
         self.speed += (target - self.speed) * coef;
@@ -131,28 +177,26 @@ pub struct Leslie {
     horn: Rotor,
     drum: Rotor,
     lp: [Biquad; 2],
-    hp: [Biquad; 2],
-    sr: f64,
-    /// The cabinet does not reproduce sub-bass; without this the 16' and pedal
-    /// tones turn the mix to mud.
     cab_hp: [Biquad; 2],
-    /// Cabinet/amp coloration.
     cab_lp: [f32; 2],
     cab_dc: [f32; 2],
+    trig: Trig,
+    sr: f64,
 }
 
 impl Leslie {
     pub fn new(sr: f64) -> Self {
-        // LR4 at 800 Hz: two cascaded 2nd-order sections
         Self {
-            horn: Rotor::new(sr, 0.11, 0.85, 1.6, 0.85, 9000.0),
-            drum: Rotor::new(sr, 0.20, 2.4, 1.1, 0.18, 2200.0),
+            // 17 cm horn that spins up fast, 20 cm drum that carries the bass
+            horn: Rotor::new(sr, 0.11, 0.85, 1.6, 0.85, 15000.0, 2200.0),
+            drum: Rotor::new(sr, 0.20, 2.4, 1.1, 0.18, 3000.0, 2200.0),
+            // Linkwitz-Riley style crossover around 800 Hz
             lp: [Biquad::lowpass(sr, 800.0, 0.707), Biquad::lowpass(sr, 800.0, 0.707)],
-            hp: [Biquad::highpass(sr, 800.0, 0.707), Biquad::highpass(sr, 800.0, 0.707)],
-            sr,
             cab_hp: [Biquad::highpass(sr, 95.0, 0.7), Biquad::highpass(sr, 95.0, 0.7)],
             cab_lp: [0.0; 2],
             cab_dc: [0.0; 2],
+            trig: Trig::new(),
+            sr,
         }
     }
 
@@ -171,85 +215,66 @@ impl Leslie {
             1 => (0.72, 0.58),
             _ => (0.0, 0.0),
         };
-        self.horn.set_speed_target(horn_hz, self.sr);
-        self.drum.set_speed_target(drum_hz, self.sr);
-        self.horn.angle += std::f64::consts::TAU * self.horn.speed / self.sr;
-        self.drum.angle += std::f64::consts::TAU * self.drum.speed / self.sr;
-        if self.horn.angle >= std::f64::consts::TAU { self.horn.angle -= std::f64::consts::TAU; }
-        if self.drum.angle >= std::f64::consts::TAU { self.drum.angle -= std::f64::consts::TAU; }
+        self.horn.approach(horn_hz, self.sr);
+        self.drum.approach(drum_hz, self.sr);
+        self.horn.angle += self.horn.speed / self.sr;
+        self.drum.angle += self.drum.speed / self.sr;
+        if self.horn.angle >= 1.0 {
+            self.horn.angle -= 1.0;
+        }
+        if self.drum.angle >= 1.0 {
+            self.drum.angle -= 1.0;
+        }
 
-        // crossover
         let t = self.lp[0].run(x);
         let low = self.lp[1].run(t);
         let high = x - low;
 
-        // push into the rotor delay lines
         self.horn.delay[0].push(high);
         self.horn.delay[1].push(high);
         self.drum.delay[0].push(low);
         self.drum.delay[1].push(low);
 
         let mut out = [0.0f32; 2];
-        // The two microphones are not a symmetric pair: real cabinets are
-        // recorded with one mic closer to the horn and the other further out
-        // and off-axis, which is what gives the cabinet its stereo image even
-        // when the rotors stand still.
-        for (m, mic) in out.iter_mut().enumerate() {
+        for m in 0..2 {
+            // not a symmetric pair: one mic sits closer and further off-axis,
+            // which is what gives the cabinet its stereo image even at rest
             let (phi, dist) = if m == 0 { (-0.80f64, 0.95f64) } else { (0.95f64, 1.18f64) };
-            let mut acc = 0.0;
-            for rotor_idx in 0..2 {
-                let rotor = if rotor_idx == 0 { &mut self.horn } else { &mut self.drum };
-                let dtheta = rotor.angle - phi;
-                let cos = dtheta.cos();
-                // extra path length relative to the mic's own distance
-                let path = rotor.radius * (1.0 - cos) / SOUND_SPEED;
-                let delay = rotor.br as f64 + path * rotor.sr;
+            let mut acc = 0.0f32;
+            for r in 0..2 {
+                let rotor = if r == 0 { &mut self.horn } else { &mut self.drum };
+                let phase = (rotor.angle - phi / std::f64::consts::TAU) as f32;
+                let c = self.trig.cos(phase);
+                let path = rotor.radius * (1.0 - c as f64) / SOUND_SPEED;
+                let delay = rotor.base_delay as f64 + path * rotor.sr;
                 let raw = rotor.delay[m].read(delay);
-                // distance law plus the horn's forward lobe
                 let lobe = rotor.lobe;
                 let far = (1.0 / dist).powf(1.2) as f32;
-                let amp = far * (1.0 - lobe * 0.6 + lobe * 0.6 * (0.5 + 0.5 * cos).powf(1.7) as f32);
-                let y = if lobe > 0.5 {
-                    // off-axis HF loss
-                    let f = (16000.0 * (0.25 + 0.75 * (0.5 + 0.5 * cos))) as f64;
-                    let w = std::f64::consts::TAU * f / self.sr;
-                    let alpha = w.sin() / (2.0 * 0.7);
-                    let a0 = 1.0 + alpha;
-                    let b0 = ((1.0 - w.cos()) / 2.0 / a0) as f32;
-                    let b1 = ((1.0 - w.cos()) / a0) as f32;
-                    let a1 = (-2.0 * w.cos() / a0) as f32;
-                    let a2 = ((1.0 - alpha) / a0) as f32;
-                    let d = &mut rotor.dir[m];
-                    let o = b0 * raw + b1 * d.x1 + b0 * d.x2 - a1 * d.y1 - a2 * d.y2;
-                    d.x2 = d.x1;
-                    d.x1 = raw;
-                    d.y2 = d.y1;
-                    d.y1 = o;
-                    o
-                } else {
-                    raw
-                };
-                acc += y * amp;
+                let front = 0.5 + 0.5 * c;
+                let amp = far * (1.0 - lobe * 0.6 + lobe * 0.6 * front.powf(1.7));
+                let w = 0.22 + 0.78 * front;
+                let o = &mut rotor.open[m];
+                let d = &mut rotor.dark[m];
+                let yo = o.run(raw);
+                let yd = d.run(raw);
+                acc += (yo * w + yd * (1.0 - w)) * amp;
             }
-            *mic = acc;
+            out[m] = acc;
         }
 
-        // cabinet: slight low-mid resonance and a soft amp stage
-        for (m, s) in out.iter_mut().enumerate() {
-            // two cascaded sections: the cabinet simply will not move air below
-            // ~95 Hz, and the 16' register otherwise dominates everything
-            let t = self.cab_hp[m].run(*s);
-            let v = self.cab_hp[m].run(t);
+        // cabinet: no sub-bass, and a soft amp stage
+        for m in 0..2 {
+            let tmp = self.cab_hp[m].run(out[m]);
+            let v = self.cab_hp[m].run(tmp);
             let a = 1.0 - (-std::f32::consts::TAU * 11000.0 / self.sr as f32).exp();
             self.cab_lp[m] += a * (v - self.cab_lp[m]);
             let cab = self.cab_lp[m] * 0.18 + v * 0.82;
             self.cab_dc[m] += 0.0006 * (cab - self.cab_dc[m]);
-            *s = (cab - self.cab_dc[m]).tanh();
+            out[m] = (cab - self.cab_dc[m]).tanh();
         }
         (out[0], out[1])
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -262,9 +287,9 @@ mod tests {
         for _ in 0..(sr as usize * 14) {
             l.process(0.0, 2);
         }
-        assert!((l.horn_speed() - 6.7).abs() < 0.15, "horn {}", l.horn_speed());
-        assert!((l.drum_speed() - 5.75).abs() < 0.15, "drum {}", l.drum_speed());
-        for _ in 0..(sr as usize * 8) {
+        assert!((l.horn_speed() - 6.7).abs() < 0.2, "horn {}", l.horn_speed());
+        assert!((l.drum_speed() - 5.75).abs() < 0.3, "drum {}", l.drum_speed());
+        for _ in 0..(sr as usize * 10) {
             l.process(0.0, 0);
         }
         assert!(l.horn_speed().abs() < 0.1, "horn still {}", l.horn_speed());

@@ -57,9 +57,10 @@ impl Wiring {
                 v.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
                 if let Some(&(b, w, g)) = v.first() {
                     best[key][0][bus] = Contact { wheel: w, gain: g };
-                    for &(bb, ww, gg) in v.iter().skip(1) {
-                        // keep the leakage that is loud enough to be heard
-                        if gg > 0.002 {
+                    // keep only the loudest leakage: the long tail of the
+                    // matrix is inaudible and costs the audio thread time
+                    for &(bb, ww, gg) in v.iter().skip(1).take(6) {
+                        if gg > 0.01 {
                             leak[key].push((bb, ww, gg));
                         }
                     }

@@ -32,6 +32,8 @@ pub struct Synth {
     rotary: u32,
     dc_l: f32,
     dc_r: f32,
+    scratch: Vec<f32>,
+    xruns: u32,
     queue: Queue,
     probe: Option<std::sync::Arc<Probe>>,
 }
@@ -52,6 +54,8 @@ impl Synth {
             rotary: 99,
             dc_l: 0.0,
             dc_r: 0.0,
+            scratch: Vec::new(),
+            xruns: 0,
             queue,
             probe: None,
         }
@@ -115,13 +119,23 @@ impl Synth {
         self.drain();
         self.refresh();
         let frames = out.len() / 2;
-        let mut mono = vec![0.0f32; frames];
+
+        // the audio thread never allocates: the scratch buffer is reused
+        let mut mono = std::mem::take(&mut self.scratch);
+        if mono.len() != frames {
+            mono.resize(frames, 0.0);
+        }
+        let t0 = std::time::Instant::now();
         self.organ.process(&mut mono);
+        let organ_us = t0.elapsed().as_micros() as u32;
+
+        let g = self.volume * 0.9;
+        let drive = self.drive;
+        let rotary = self.rotary;
         for (i, m) in mono.iter().enumerate() {
-            let pre = self.preamp.process(*m, self.drive);
+            let pre = self.preamp.process(*m, drive);
             let sc = self.scanner.process(pre);
-            let (l, r) = self.leslie.process(sc, self.rotary);
-            let g = self.volume * 0.9;
+            let (l, r) = self.leslie.process(sc, rotary);
             // DC blocker: the asymmetric tube stage leaves a small offset
             self.dc_l += 0.0004 * (l - self.dc_l);
             self.dc_r += 0.0004 * (r - self.dc_r);
@@ -133,6 +147,19 @@ impl Synth {
             out[i * 2] = lo;
             out[i * 2 + 1] = ro;
         }
+        self.scratch = mono;
         self.block_counter = self.block_counter.wrapping_add(1);
+
+        // a block that takes longer than 70% of its own duration will underrun
+        let budget_us = (frames as f64 * 1e6 / self.sr) as u32;
+        if organ_us * 10 > budget_us * 7 {
+            self.xruns += 1;
+            if self.xruns % 50 == 1 {
+                eprintln!(
+                    "audio: блок {} мкс при бюджете {} мкс — не успеваю (всего {})",
+                    organ_us, budget_us, self.xruns
+                );
+            }
+        }
     }
 }
