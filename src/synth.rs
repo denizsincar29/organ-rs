@@ -34,6 +34,10 @@ pub struct Synth {
     dc_r: f32,
     scratch: Vec<f32>,
     events: Vec<Event>,
+    last_block: Option<std::time::Instant>,
+    max_gap_us: u32,
+    max_work_us: u32,
+    blocks: u32,
     pub dry: bool,
     xruns: u32,
     queue: Queue,
@@ -58,6 +62,10 @@ impl Synth {
             dc_r: 0.0,
             scratch: Vec::new(),
             events: Vec::with_capacity(64),
+            last_block: None,
+            max_gap_us: 0,
+            max_work_us: 0,
+            blocks: 0,
             dry: false,
             xruns: 0,
             queue,
@@ -118,6 +126,15 @@ impl Synth {
     }
 
     pub fn process(&mut self, out: &mut [f32]) {
+        let now = std::time::Instant::now();
+        self.blocks += 1;
+        if let Some(prev) = self.last_block {
+            let gap = now.duration_since(prev).as_micros() as u32;
+            if gap > self.max_gap_us {
+                self.max_gap_us = gap;
+            }
+        }
+        self.last_block = Some(now);
         self.drain();
         self.refresh();
         let frames = out.len() / 2;
@@ -156,6 +173,29 @@ impl Synth {
             out[i * 2 + 1] = ro;
         }
         self.scratch = mono;
+        let work = now.elapsed().as_micros() as u32;
+        if work > self.max_work_us {
+            self.max_work_us = work;
+        }
+        if self.blocks % 200 == 0 {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/b3.perf.log")
+            {
+                let _ = writeln!(
+                    f,
+                    "blocks {}: nominal {:.2} ms, worst work {} us, worst gap {} us",
+                    self.blocks,
+                    frames as f64 * 1000.0 / self.sr,
+                    self.max_work_us,
+                    self.max_gap_us
+                );
+            }
+            self.max_gap_us = 0;
+            self.max_work_us = 0;
+        }
         self.block_counter = self.block_counter.wrapping_add(1);
 
         // a block that takes longer than 70% of its own duration will underrun

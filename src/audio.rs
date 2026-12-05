@@ -7,12 +7,29 @@ use std::sync::{Arc, Mutex};
 
 use crate::synth::Synth;
 
+/// Denormals are poison in a feedback DSP chain: the filter states decay into
+/// the denormal range and the CPU falls off a cliff exactly when the organ is
+/// quiet, which shows up as periodic crackle. FTZ/DAZ makes those numbers
+/// zero instead of slow.
+#[inline]
+pub fn enable_ftz() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
+        const FTZ: u32 = 0x8000;
+        const DAZ: u32 = 0x0040;
+        let csr = _mm_getcsr();
+        _mm_setcsr(csr | FTZ | DAZ);
+    }
+}
+
 /// Period we ask for, in frames. Small = playable latency; if the device
 /// refuses it we fall back to whatever the server suggests.
 static WANT_BUFFER: AtomicU32 = AtomicU32::new(512);
 
 pub fn set_buffer(frames: u32) {
-    WANT_BUFFER.store(frames.max(32), Ordering::Relaxed);
+    // 0 = let the server choose the period (still low-latency via PIPEWIRE_LATENCY)
+    WANT_BUFFER.store(frames, Ordering::Relaxed);
 }
 
 /// Level meter, so `--selftest` can prove sound is actually flowing.
@@ -115,6 +132,7 @@ fn build(
         SampleFormat::F32 => device.build_output_stream(
             config,
             move |data: &mut [f32], _| {
+                enable_ftz();
                 let Ok(mut synth) = synth.try_lock() else { return };
                 scratch.resize(data.len() * 2 / channels.max(1), 0.0);
                 synth.process(&mut scratch);
@@ -126,6 +144,7 @@ fn build(
         SampleFormat::I16 => device.build_output_stream(
             config,
             move |data: &mut [i16], _| {
+                enable_ftz();
                 let Ok(mut synth) = synth.try_lock() else { return };
                 scratch.resize(data.len() * 2 / channels.max(1), 0.0);
                 synth.process(&mut scratch);
@@ -161,17 +180,40 @@ pub fn start(
     let mut warm = vec![0.0f32; 1024];
     s.process(&mut warm);
 
+    if std::env::var_os("PIPEWIRE_LATENCY").is_none() {
+        let want = WANT_BUFFER.load(Ordering::Relaxed);
+        if want > 0 {
+            std::env::set_var(
+                "PIPEWIRE_LATENCY",
+                format!("{}/{}", want, config.sample_rate.0),
+            );
+        }
+    }
     let shared = Arc::new(Mutex::new(s));
     let want = WANT_BUFFER.load(Ordering::Relaxed);
 
     // ask for a small period first: that is what makes it playable under the
     // fingers. Only if the device refuses do we take the server's default.
     let mut cfg = config.clone();
-    cfg.buffer_size = cpal::BufferSize::Fixed(want);
+    cfg.buffer_size = if want == 0 {
+        cpal::BufferSize::Default
+    } else {
+        cpal::BufferSize::Fixed(want)
+    };
     match build(&device, &cfg, format, shared.clone()) {
         Ok(stream) => {
             stream.play().map_err(|e| e.to_string())?;
-            eprintln!("audio: период {} сэмплов", want);
+            if want == 0 {
+                eprintln!("audio: период выбирает сервер");
+            } else {
+                eprintln!("audio: период {} сэмплов", want);
+            }
+            if device.name().map(|n| n == "default" || n == "pipewire").unwrap_or(false) {
+                eprintln!(
+                    "audio: играю через PipeWire; если слышно треск — попробуй прямой путь, \
+                     например --out hw:CARD=Device,DEV=0"
+                );
+            }
             Ok(stream)
         }
         Err(e) => {

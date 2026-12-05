@@ -170,12 +170,7 @@ fn main() {
     // PipeWire sizes the client's graph from this: without it the ALSA plugin
     // negotiates its own (larger) quantum and the extra buffering shows up as
     // latency and, on a busy machine, as xruns.
-    if std::env::var_os("PIPEWIRE_LATENCY").is_none() {
-        std::env::set_var(
-            "PIPEWIRE_LATENCY",
-            format!("{}/{}", want_buffer, arg(&args, "--sr").unwrap_or_else(|| "48000".into())),
-        );
-    }
+    // (the rate is only known after the device opens, so this is done there)
     let out_name = arg(&args, "--out");
     let (device, config, format) = match audio::open(out_name.as_deref()) {
         Ok(v) => v,
