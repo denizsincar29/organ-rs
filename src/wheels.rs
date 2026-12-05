@@ -34,8 +34,11 @@ impl Bank {
             // a measurable 2nd harmonic in, less 3rd, and each wheel in the
             // bank is a bit different, which is what makes chords shimmer.
             let r = (hash(w) % 1000) as f64 / 1000.0;
-            let h2 = 0.035 + 0.020 * r;
-            let h3 = 0.010 + 0.012 * (1.0 - r);
+            // A tonewheel is a very pure sine: the character of the
+            // instrument does not come from wheel harmonics but from the
+            // contacts, the scanner and the cabinet.
+            let h2 = 0.006 + 0.004 * r;
+            let h3 = 0.0015 + 0.0020 * (1.0 - r);
             let slot = &mut table[(w - 1) * TABLE_LEN..w * TABLE_LEN];
             for (i, s) in slot.iter_mut().enumerate() {
                 let t = i as f64 / TABLE_LEN as f64;
@@ -43,7 +46,7 @@ impl Bank {
                 *s = (ph.sin()
                     + h2 * (2.0 * ph).sin()
                     + h3 * (3.0 * ph).sin()
-                    + 0.004 * (4.0 * ph).sin()) as f32;
+                    + 0.0005 * (4.0 * ph).sin()) as f32;
             }
             // normalise so all wheels carry the same RMS
             let norm = 1.0 / (1.0 + (h2 * h2) / 4.0 + (h3 * h3) / 9.0).sqrt();
@@ -71,7 +74,7 @@ impl Bank {
             let frac = (ph - i as f64) as f32;
             let base = w * TABLE_LEN;
             let a = self.table[base + i];
-            let b = self.table[base + (i + 1) & (TABLE_LEN - 1)];
+            let b = self.table[base + ((i + 1) & (TABLE_LEN - 1))];
             out[w] = a + (b - a) * frac;
             let mut p = ph + self.inc[w];
             if p >= TABLE_LEN as f64 {

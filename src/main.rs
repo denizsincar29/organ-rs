@@ -59,6 +59,9 @@ fn main() {
             std::sync::atomic::Ordering::Relaxed,
         );
     }
+    if args.iter().any(|a| a == "--no-perc") {
+        params.perc_on.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     if args.iter().any(|a| a == "--perc") {
         params.perc_on.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -82,6 +85,7 @@ fn main() {
         let sr = arg(&args, "--sr").and_then(|v| v.parse().ok()).unwrap_or(48_000f64);
         let seconds: f64 = arg(&args, "--seconds").and_then(|v| v.parse().ok()).unwrap_or(3.0);
         let mut synth = Synth::new(sr, params.clone(), queue.clone());
+        synth.dry = args.iter().any(|a| a == "--dry");
         let frames = (seconds * sr) as usize;
         let mut l = Vec::with_capacity(frames);
         let mut r = Vec::with_capacity(frames);

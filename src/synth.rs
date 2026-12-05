@@ -33,6 +33,7 @@ pub struct Synth {
     dc_l: f32,
     dc_r: f32,
     scratch: Vec<f32>,
+    pub dry: bool,
     xruns: u32,
     queue: Queue,
     probe: Option<std::sync::Arc<Probe>>,
@@ -55,6 +56,7 @@ impl Synth {
             dc_l: 0.0,
             dc_r: 0.0,
             scratch: Vec::new(),
+            dry: false,
             xruns: 0,
             queue,
             probe: None,
@@ -133,6 +135,12 @@ impl Synth {
         let drive = self.drive;
         let rotary = self.rotary;
         for (i, m) in mono.iter().enumerate() {
+            if self.dry {
+                let v = (*m * g).clamp(-1.0, 1.0);
+                out[i * 2] = v;
+                out[i * 2 + 1] = v;
+                continue;
+            }
             let pre = self.preamp.process(*m, drive);
             let sc = self.scanner.process(pre);
             let (l, r) = self.leslie.process(sc, rotary);

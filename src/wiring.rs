@@ -59,9 +59,11 @@ impl Wiring {
                     best[key][0][bus] = Contact { wheel: w, gain: g };
                     // keep only the loudest leakage: the long tail of the
                     // matrix is inaudible and costs the audio thread time
-                    for &(bb, ww, gg) in v.iter().skip(1).take(6) {
-                        if gg > 0.01 {
-                            leak[key].push((bb, ww, gg));
+                    // Crosstalk between contacts is real but sits far below
+                    // the fundamental: keep only the loudest couple, very quiet.
+                    for &(bb, ww, gg) in v.iter().skip(1).take(2) {
+                        if gg > 0.002 {
+                            leak[key].push((bb, ww, gg * 0.15));
                         }
                     }
                 }
