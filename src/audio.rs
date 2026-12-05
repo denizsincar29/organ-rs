@@ -9,7 +9,7 @@ use crate::synth::Synth;
 
 /// Period we ask for, in frames. Small = playable latency; if the device
 /// refuses it we fall back to whatever the server suggests.
-static WANT_BUFFER: AtomicU32 = AtomicU32::new(256);
+static WANT_BUFFER: AtomicU32 = AtomicU32::new(512);
 
 pub fn set_buffer(frames: u32) {
     WANT_BUFFER.store(frames.max(32), Ordering::Relaxed);

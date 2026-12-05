@@ -33,6 +33,7 @@ pub struct Synth {
     dc_l: f32,
     dc_r: f32,
     scratch: Vec<f32>,
+    events: Vec<Event>,
     pub dry: bool,
     xruns: u32,
     queue: Queue,
@@ -56,6 +57,7 @@ impl Synth {
             dc_l: 0.0,
             dc_r: 0.0,
             scratch: Vec::new(),
+            events: Vec::with_capacity(64),
             dry: false,
             xruns: 0,
             queue,
@@ -95,26 +97,24 @@ impl Synth {
     }
 
     fn drain(&mut self) {
-        let events: Vec<Event> = {
-            match self.queue.try_lock() {
-                Ok(mut q) => {
-                    let v = q.clone();
-                    q.clear();
-                    v
-                }
-                Err(_) => Vec::new(),
-            }
-        };
+        // no allocation in the audio thread: swap the queue into our own buffer
+        let mut events = std::mem::take(&mut self.events);
+        events.clear();
+        if let Ok(mut q) = self.queue.try_lock() {
+            events.extend_from_slice(&q);
+            q.clear();
+        }
         if std::env::var("B3_DEBUG").is_ok() && !events.is_empty() {
             eprintln!("drain {} events", events.len());
         }
-        for ev in events {
-            match ev {
+        for i in 0..events.len() {
+            match events[i] {
                 Event::On(n, v) => self.organ.note_on(n, v),
                 Event::Off(n) => self.organ.note_off(n),
                 Event::AllOff => self.organ.all_notes_off(),
             }
         }
+        self.events = events;
     }
 
     pub fn process(&mut self, out: &mut [f32]) {
@@ -163,10 +163,19 @@ impl Synth {
         if organ_us * 10 > budget_us * 7 {
             self.xruns += 1;
             if self.xruns % 50 == 1 {
-                eprintln!(
-                    "audio: блок {} мкс при бюджете {} мкс — не успеваю (всего {})",
-                    organ_us, budget_us, self.xruns
-                );
+                // never do blocking IO per block: one line every 50 slow blocks
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("/tmp/b3.perf.log")
+                {
+                    let _ = writeln!(
+                        f,
+                        "slow block {} us of {} us budget ({} total)",
+                        organ_us, budget_us, self.xruns
+                    );
+                }
             }
         }
     }

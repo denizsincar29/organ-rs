@@ -208,7 +208,7 @@ impl Organ {
                 self.perc_env *= self.perc_decay;
             }
             for c in self.clicks.iter_mut() {
-                acc += c.next() * 0.12;
+                acc += c.next() * 0.08;
             }
             *s = acc * 0.22;
         }

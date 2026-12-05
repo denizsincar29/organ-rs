@@ -270,7 +270,15 @@ impl Leslie {
             self.cab_lp[m] += a * (v - self.cab_lp[m]);
             let cab = self.cab_lp[m] * 0.18 + v * 0.82;
             self.cab_dc[m] += 0.0006 * (cab - self.cab_dc[m]);
-            out[m] = (cab - self.cab_dc[m]).tanh();
+            // soft clip, but linear well past the levels we actually reach:
+            // tanh() here was colouring the tone even at -10 dBFS
+            let v = cab - self.cab_dc[m];
+            let a = v.abs();
+            out[m] = if a <= 0.7 {
+                v * (1.0 - v * v * 0.09)
+            } else {
+                v.signum() * (0.7 * (1.0 - 0.49 * 0.09) + (a - 0.7) * 0.6)
+            };
         }
         (out[0], out[1])
     }

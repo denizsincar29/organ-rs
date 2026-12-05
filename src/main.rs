@@ -165,10 +165,16 @@ fn main() {
         return;
     }
 
-    if let Some(b) = arg(&args, "--buffer") {
-        if let Ok(n) = b.parse::<u32>() {
-            audio::set_buffer(n);
-        }
+    let want_buffer = arg(&args, "--buffer").and_then(|b| b.parse::<u32>().ok()).unwrap_or(512);
+    audio::set_buffer(want_buffer);
+    // PipeWire sizes the client's graph from this: without it the ALSA plugin
+    // negotiates its own (larger) quantum and the extra buffering shows up as
+    // latency and, on a busy machine, as xruns.
+    if std::env::var_os("PIPEWIRE_LATENCY").is_none() {
+        std::env::set_var(
+            "PIPEWIRE_LATENCY",
+            format!("{}/{}", want_buffer, arg(&args, "--sr").unwrap_or_else(|| "48000".into())),
+        );
     }
     let out_name = arg(&args, "--out");
     let (device, config, format) = match audio::open(out_name.as_deref()) {
